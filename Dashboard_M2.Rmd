@@ -1,0 +1,416 @@
+---
+title: "Pennsylvania Drug Overdose Dashboard"
+author: "Aaron Colon"
+subtitle: "BSTA 374 · Milestone M2"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: columns
+    vertical_layout: scroll
+    source_code: embed
+    self_contained: true
+runtime: shiny
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+
+library(shiny)
+library(tidyverse)
+library(sf)
+library(tigris)
+library(lubridate)
+library(leaflet)
+library(ggplot2)
+library(scales)
+library(plotly)
+
+options(tigris_use_cache = TRUE)
+
+# PART A — Data preparation. 
+
+raw <- readr::read_csv(
+  "data/PA_overdose_2020_2026.csv",
+  col_types = readr::cols(
+    FIPS = readr::col_character(),
+    `Provisional Drug Overdose Deaths` = readr::col_character(),
+    .default = readr::col_guess()
+  ),
+  show_col_types = FALSE
+)
+
+dat <- raw |>
+  dplyr::filter(ST_ABBREV == "PA") |>
+  dplyr::transmute(
+    GEOID = stringr::str_pad(FIPS, width = 5, side = "left", pad = "0"),
+    county = stringr::str_remove(COUNTYNAME, " County$"),
+    month = lubridate::mdy(MonthEndingDate),
+    deaths = readr::parse_number(`Provisional Drug Overdose Deaths`)
+  )
+
+latest_month <- max(dat$month, na.rm = TRUE)
+
+# Load 2025 Census population estimates
+census_pa <- read_csv(
+  "data/co-est2025-pop-42.csv",
+  skip = 4,
+  col_names = paste0("V", 1:8),
+  show_col_types = FALSE
+) |>
+  filter(str_detect(V1, "^\\..+ County, Pennsylvania$")) |>
+  transmute(
+    county = str_remove_all(
+      V1, "^\\.| County, Pennsylvania$"
+    ),
+    population_2025 = readr::parse_number(as.character(V8))
+  )
+
+# Verify all 67 counties were loaded
+nrow(census_pa)
+
+# Join overdose counts with Census populations
+by_area <- dat |>
+  filter(month == latest_month) |>
+  select(GEOID, county, cases = deaths) |>
+  left_join(census_pa, by = "county") |>
+  mutate(
+    rate = 100000 * cases / population_2025
+  )
+
+by_period <- dat |>
+  dplyr::group_by(month) |>
+  dplyr::summarise(
+    cases = sum(deaths, na.rm = TRUE),
+    n_suppressed = sum(is.na(deaths)),
+    .groups = "drop"
+  )
+
+# 2020 Census cartographic county boundaries
+pa_counties <- tigris::counties(
+  state = "PA", cb = TRUE, year = 2020, progress_bar = FALSE
+) |>
+  dplyr::select(GEOID, NAME, geometry) |>
+  sf::st_transform(4326)
+
+my_map <- dplyr::left_join(pa_counties, by_area, by = "GEOID")
+
+# Check a failed boundary join separately from suppressed counts.
+join_missing <- dplyr::anti_join(
+  sf::st_drop_geometry(pa_counties), by_area, by = "GEOID"
+)
+stopifnot(nrow(join_missing) == 0, nrow(my_map) == 67)
+
+# Possible totals including suppressed county counts
+suppression_band <- by_period |>
+  mutate(
+    lower = cases + n_suppressed,
+    upper = cases + 9 * n_suppressed,
+    area = "Pennsylvania (available counties)"
+  )
+
+# Fixed color classes across all reporting periods
+pooled <- dat |>
+  left_join(census_pa, by = "county") |>
+  group_by(GEOID) |>
+  summarise(
+    rate = 1e5 * mean(deaths, na.rm = TRUE) /
+      first(population_2025),
+    .groups = "drop"
+  )
+
+map_breaks <- unique(c(
+  0,
+  as.numeric(quantile(
+    pooled$rate,
+    probs = c(0.2, 0.4, 0.6, 0.8),
+    na.rm = TRUE
+  )),
+  Inf
+))
+```
+
+
+
+Column {.sidebar data-width=250}
+-----------------------------------------------------------------------
+
+```{r controls}
+selectInput("county", "County",
+            choices = sort(unique(dat$county)),
+            selected = "Philadelphia")
+
+sliderInput("period", "Reporting period",
+            min = min(dat$month, na.rm = TRUE),
+            max = max(dat$month, na.rm = TRUE),
+            value = range(dat$month, na.rm = TRUE),
+            timeFormat = "%b %Y")
+```
+
+Select a Pennsylvania county and a range of reporting months.
+The map, time series, and summary will reflect your selection.
+Each reporting month represents a rolling 12-month overdose death count.
+
+
+```{r reactive-summary}
+by_county <- reactive({
+  req(input$period)
+
+  dat |>
+    filter(between(month, input$period[1], input$period[2])) |>
+    left_join(census_pa, by = "county") |>
+    group_by(GEOID, county) |>
+    summarise(
+      n_periods = n(),
+      n_reported = sum(!is.na(deaths) & !is.na(population_2025)),
+      cases = if (n_reported > 0) mean(deaths[!is.na(population_2025)], na.rm = TRUE) else NA_real_,
+      population_2025 = first(population_2025),
+      rate = 1e5 * cases / population_2025,
+      .groups = "drop"
+    )
+})
+```
+
+
+Column {data-width=700}
+-----------------------------------------------------------------------
+
+
+### Average annual overdose death rates by county, Pennsylvania — selected reporting period
+```{r map, fig.height=6.5}
+renderLeaflet({
+
+  req(input$county, input$period)
+
+  my_map <- left_join(
+    pa_counties,
+    by_county(),
+    by = "GEOID"
+  )
+
+  pal <- leaflet::colorBin(
+    palette = "YlOrRd",
+    domain = my_map$rate,
+    bins = map_breaks,
+    na.color = "#D9D9D9",
+    pretty = FALSE
+  )
+
+  my_map <- my_map |>
+    mutate(
+      hover_text = if_else(
+        is.na(rate),
+        paste0(NAME, " County: No reported counts"),
+        paste0(
+          NAME, " County: ",
+          scales::number(rate, accuracy = 0.1),
+          " deaths per 100,000; ",
+          scales::number(cases, accuracy = 0.1),
+          " average annual overdose deaths; population ",
+          scales::comma(population_2025)
+        )
+      )
+    )
+
+  leaflet::leaflet(my_map) |>
+    leaflet::addTiles() |>
+    leaflet::addPolygons(
+      color = "white",
+      weight = 1,
+      fillColor = ~pal(rate),
+      fillOpacity = 0.85,
+      label = ~hover_text,
+      highlightOptions = leaflet::highlightOptions(
+        color = "#333333",
+        weight = 2,
+        bringToFront = TRUE
+      )
+    ) |>
+    leaflet::addPolygons(
+      data = filter(my_map, NAME == input$county),
+      fill = FALSE,
+      color = "#222222",
+      weight = 4,
+      opacity = 1,
+      label = ~hover_text
+    ) |>
+    leaflet::addLegend(
+      position = "bottomright",
+      pal = pal,
+      values = ~rate,
+      title = paste0(
+        "Average annual deaths per 100,000<br>",
+        format(input$period[1], "%b %Y"),
+        " – ",
+        format(input$period[2], "%b %Y")
+      ),
+      opacity = 0.85,
+      na.label = "No reported counts"
+    )
+
+})
+```
+
+> Darker red counties represent higher average annual drug overdose death rates per 100,000 residents during the selected reporting period. Rates use available rolling 12-month overdose death counts and 2025 Census population estimates. Gray counties indicate unavailable counts. The selected county is outlined in black.
+
+### Selected county summary
+
+```{r selected-summary}
+flexdashboard::renderValueBox({
+
+  req(input$county, input$period)
+
+  one <- filter(
+    by_county(),
+    county == input$county
+  )
+
+  validate(need(
+    nrow(one) == 1,
+    "No data for this area and period."
+  ))
+
+  flexdashboard::valueBox(
+    if (is.na(one$rate)) "Not available"
+    else sprintf("%.1f per 100,000", one$rate),
+
+    caption = sprintf(
+      "%s, %s – %s: %s average annual deaths; %d/%d months reported",
+      input$county,
+      format(input$period[1], "%b %Y"),
+      format(input$period[2], "%b %Y"),
+      ifelse(
+        is.na(one$cases),
+        "Unavailable",
+        sprintf("%.1f", one$cases)
+      ),
+      one$n_reported,
+      one$n_periods
+    ),
+
+    icon = "fa-heartbeat"
+  )
+
+})
+```
+
+Column {data-width=550}
+-----------------------------------------------------------------------
+
+### Drug overdose deaths over time — Pennsylvania and selected county
+```{r time-series, fig.height=7}
+renderPlotly({
+
+  req(input$county, input$period)
+
+  series_data <- bind_rows(
+    by_period |>
+      transmute(
+        month, cases,
+        area = "Pennsylvania (available counties)"
+      ),
+    dat |>
+      filter(county == input$county) |>
+      transmute(
+        month,
+        cases = deaths,
+        area = paste0(input$county, " County")
+      )
+  )
+
+  p <- ggplot(series_data, aes(month, cases)) +
+
+    # Shade the selected reporting period
+    annotate(
+      "rect",
+      xmin = input$period[1],
+      xmax = input$period[2],
+      ymin = -Inf,
+      ymax = Inf,
+      fill = "grey90"
+    ) +
+
+    # Possible suppressed deaths
+    geom_ribbon(
+      data = suppression_band,
+      aes(
+        x = month,
+        ymin = lower,
+        ymax = upper
+      ),
+      inherit.aes = FALSE,
+      fill = "#D69E66",
+      alpha = 0.35
+    ) +
+
+    geom_line(
+      aes(color = area),
+      linewidth = 1.05,
+      na.rm = TRUE
+    ) +
+
+    scale_color_manual(
+      values = setNames(
+        c("black", "#B2182B"),
+        c(
+          "Pennsylvania (available counties)",
+          paste0(input$county, " County")
+        )
+      )
+    ) +
+
+    facet_wrap(
+      ~area,
+      ncol = 1,
+      scales = "free_y"
+    ) +
+
+    scale_x_date(
+      date_breaks = "1 year",
+      date_labels = "%Y"
+    ) +
+
+    scale_y_continuous(
+      labels = scales::label_comma()
+    ) +
+
+    labs(
+      x = "Year",
+      y = "Deaths (rolling 12-month count)"
+    ) +
+
+    theme_minimal(base_size = 12) +
+
+    theme(
+      legend.position = "none",
+      strip.text = element_text(face = "bold")
+    )
+
+  ggplotly(p)
+
+})
+```
+
+> Gray shading marks the selected reporting period.
+Orange shading shows the possible contribution of
+suppressed county counts to statewide totals.
+Panels use different y-axis scales.
+Missing county counts are not zero.
+
+
+
+### About these data
+Choose a county and reporting period in the sidebar to explore
+changes in overdose death rates and counts across Pennsylvania.
+
+- **Outcome and period:** Provisional county-level drug overdose deaths for rolling 12-month periods ending `r format(min(dat$month, na.rm = TRUE), "%B %Y")` through `r format(latest_month, "%B %Y")`.
+- **Population at risk:** Residents of Pennsylvania's 67 counties.
+- **Geography:** Pennsylvania counties, matched to 2020 U.S. Census county boundaries using five-digit FIPS/GEOID codes.
+- **Method:** The map displays average annual overdose death rates per 100,000 residents, calculated using available rolling 12-month death counts for the selected reporting months and 2025 Census county population estimates. The time series displays reported overdose deaths for Pennsylvania and the selected county. Gray shading marks the selected period, while orange shading represents the possible contribution of suppressed county counts.
+
+- **Source:** CDC National Center for Health Statistics, VSRR Provisional County-Level Drug Overdose Death Counts; U.S. Census Bureau Vintage 2025 County Population Estimates; county boundaries from the U.S. Census Bureau through the `tigris` R package.
+
+- **Suppressed data:** At the latest reporting period (`r format(latest_month, "%B %Y")`), `r sum(is.na(by_area$cases))` counties have suppressed overdose death counts of 1–9. These values remain missing rather than being treated as zero.
+
+- **Limitations:** Provisional overdose death counts may be revised. Suppressed county counts make statewide totals incomplete, although the shaded bounds illustrate their possible contribution. The map uses 2025 population estimates to calculate crude annual death rates, which are not age-adjusted and may be influenced by differences in county age distributions.
+
+### AI Use
+> ChatGPT was used to assist with coding, debugging, and interpreting results throughout the development of my dashboard. Specifically, AI helped with cleaning and organizing the CDC overdose dataset, creating the choropleth map and time series, and explaining data suppression and limitations. I reviewed the generated code and visualizations to ensure they accurately represented the data.
