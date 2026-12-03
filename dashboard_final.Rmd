@@ -1,0 +1,691 @@
+---
+title: "Pennsylvania Drug Overdose Dashboard"
+author: "Aaron Colon"
+subtitle: "BSTA 374 · Milestone M3"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: columns
+    vertical_layout: fill
+    source_code: embed
+    self_contained: true
+runtime: shiny
+---
+
+<style>
+/* Keep each panel inside the available screen height. */
+.chart-stage { min-height: 0; overflow: auto; }
+.chart-notes { font-size: 11px; line-height: 1.35; }
+.shiny-text-output { white-space: normal; overflow-wrap: anywhere; }
+.leaflet-container .leaflet-tooltip {
+  /* Leaflet needs the natural label width to position it correctly. */
+  white-space: nowrap !important;
+  width: max-content !important;
+  max-width: none !important;
+  min-width: 0 !important;
+  overflow-wrap: normal !important;
+  word-break: normal !important;
+  font-size: 11px;
+  line-height: 1.3;
+  pointer-events: none;
+}
+.leaflet-popup-content { overflow-wrap: anywhere; font-size: 12px; }
+.leaflet-control .legend {
+  font-size: 11px;
+  line-height: 15px;
+  max-width: 190px;
+  white-space: normal;
+}
+.leaflet-control .legend i { width: 13px; height: 13px; }
+.nav-tabs > li > a { padding: 7px 9px; font-size: 12px; }
+</style>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+
+library(shiny)
+library(tidyverse)
+library(sf)
+library(tigris)
+library(lubridate)
+library(leaflet)
+library(ggplot2)
+library(scales)
+library(plotly)
+
+options(tigris_use_cache = TRUE)
+
+# PART A — Data preparation. 
+
+raw <- readr::read_csv(
+  "data/PA_overdose_2020_2026.csv",
+  col_types = readr::cols(
+    FIPS = readr::col_character(),
+    `Provisional Drug Overdose Deaths` = readr::col_character(),
+    .default = readr::col_guess()
+  ),
+  show_col_types = FALSE
+)
+
+dat <- raw |>
+  dplyr::filter(ST_ABBREV == "PA") |>
+  dplyr::transmute(
+    GEOID = stringr::str_pad(FIPS, width = 5, side = "left", pad = "0"),
+    county = stringr::str_remove(COUNTYNAME, " County$"),
+    month = lubridate::mdy(MonthEndingDate),
+    deaths = readr::parse_number(`Provisional Drug Overdose Deaths`)
+  )
+
+latest_month <- max(dat$month, na.rm = TRUE)
+reporting_months <- sort(unique(dat$month))
+
+# Load 2025 Census population estimates
+census_pa <- read_csv(
+  "data/co-est2025-pop-42.csv",
+  skip = 4,
+  col_names = paste0("V", 1:8),
+  show_col_types = FALSE
+) |>
+  filter(str_detect(V1, "^\\..+ County, Pennsylvania$")) |>
+  transmute(
+    county = str_remove_all(
+      V1, "^\\.| County, Pennsylvania$"
+    ),
+    population_2025 = readr::parse_number(as.character(V8))
+  )
+
+# Verify all 67 counties and populations were loaded
+stopifnot(nrow(census_pa) == 67, !anyNA(census_pa$population_2025),
+          all(census_pa$population_2025 > 0),
+          !anyDuplicated(dat[c("GEOID", "month")]),
+          all(dat$county %in% census_pa$county))
+
+# Join overdose counts with Census populations
+by_area <- dat |>
+  filter(month == latest_month) |>
+  select(GEOID, county, cases = deaths) |>
+  left_join(census_pa, by = "county") |>
+  mutate(
+    rate = 100000 * cases / population_2025
+  )
+
+by_period <- dat |>
+  dplyr::group_by(month) |>
+  dplyr::summarise(
+    cases = sum(deaths, na.rm = TRUE),
+    n_suppressed = sum(is.na(deaths)),
+    .groups = "drop"
+  )
+
+# 2020 Census cartographic county boundaries
+pa_counties <- tigris::counties(
+  state = "PA", cb = TRUE, year = 2020, progress_bar = FALSE
+) |>
+  dplyr::select(GEOID, NAME, geometry) |>
+  sf::st_transform(4326)
+
+# Refresh Leaflet after a hidden dashboard tab becomes visible.
+refresh_pa_map <- function(widget) {
+  bounds <- sf::st_bbox(pa_counties)
+  widget |>
+    leaflet::fitBounds(
+      lng1 = unname(bounds["xmin"]), lat1 = unname(bounds["ymin"]),
+      lng2 = unname(bounds["xmax"]), lat2 = unname(bounds["ymax"])
+    ) |>
+    htmlwidgets::onRender(
+      "function(el, x, b) {
+        var map = this;
+        var ns = '.paMap_' + el.id.replace(/[^a-zA-Z0-9_]/g, '_');
+        var jq = window.jQuery;
+        if (el._paMapCleanup) el._paMapCleanup();
+        var timer;
+        var observer;
+        var wasVisible = false;
+        var needsFit = true;
+        function refresh() {
+          if (!el.clientWidth || !el.clientHeight) {
+            wasVisible = false;
+            return;
+          }
+          if (!wasVisible) needsFit = true;
+          wasVisible = true;
+          clearTimeout(timer);
+          timer = setTimeout(function() {
+            if (!el.clientWidth || !el.clientHeight || !el.isConnected) return;
+            map.invalidateSize({pan: false, animate: false});
+            if (needsFit) {
+              map.fitBounds([[b.south, b.west], [b.north, b.east]],
+                            {animate: false, padding: [8, 8]});
+              needsFit = false;
+            }
+          }, 150);
+        }
+        if (window.ResizeObserver) {
+          observer = new ResizeObserver(refresh);
+          observer.observe(el);
+        }
+        if (jq) {
+          jq(document).on('shown.bs.tab' + ns + ' hidden.bs.tab' + ns, refresh);
+        }
+        el._paMapCleanup = function() {
+          clearTimeout(timer);
+          if (observer) observer.disconnect();
+          if (jq) jq(document).off(ns);
+        };
+        refresh();
+      }",
+      data = list(west = unname(bounds["xmin"]),
+                  south = unname(bounds["ymin"]),
+                  east = unname(bounds["xmax"]),
+                  north = unname(bounds["ymax"]))
+    )
+}
+
+my_map <- dplyr::left_join(pa_counties, by_area, by = "GEOID")
+
+# Check a failed boundary join separately from suppressed counts.
+join_missing <- dplyr::anti_join(
+  sf::st_drop_geometry(pa_counties), by_area, by = "GEOID"
+)
+stopifnot(nrow(join_missing) == 0, nrow(my_map) == 67)
+
+# Possible totals including suppressed county counts
+suppression_band <- by_period |>
+  mutate(
+    lower = cases + n_suppressed,
+    upper = cases + 9 * n_suppressed,
+    area = "Pennsylvania (available counties)"
+  )
+
+# Fixed color classes across all reporting periods
+pooled <- dat |>
+  left_join(census_pa, by = "county") |>
+  group_by(GEOID) |>
+  summarise(
+    rate = 1e5 * mean(deaths, na.rm = TRUE) /
+      first(population_2025),
+    .groups = "drop"
+  )
+
+map_breaks <- unique(c(
+  0,
+  as.numeric(quantile(
+    pooled$rate,
+    probs = c(0.2, 0.4, 0.6, 0.8),
+    na.rm = TRUE
+  )),
+  Inf
+))
+```
+
+
+
+Column {.sidebar data-width=220}
+-----------------------------------------------------------------------
+
+```{r controls}
+selectInput("county", "County",
+            choices = sort(unique(dat$county)),
+            selected = "Philadelphia")
+
+sliderInput("period", "Reporting period",
+            min = min(dat$month, na.rm = TRUE),
+            max = max(dat$month, na.rm = TRUE),
+            value = range(dat$month, na.rm = TRUE),
+            timeFormat = "%b %Y")
+```
+
+Select a Pennsylvania county and a range of reporting months.
+Use the tabs to switch between maps, county summaries, trends and notes. Hover over a county for a short label; click it for details. The sidebar selection controls all panels.
+The change map compares the last selected reporting month with the same month one year earlier. Slider endpoints snap to the nearest available reporting month.
+Each reporting month represents a rolling 12-month overdose death count.
+
+
+```{r reactive-summary}
+# Snap arbitrary slider dates to actual month-end dates, including single-day ranges.
+period_range <- reactive({
+  req(input$period)
+  selected <- vapply(as.numeric(input$period), function(x) {
+    which.min(abs(as.numeric(reporting_months) - x))
+  }, integer(1))
+  sort(reporting_months[selected])
+})
+
+by_county <- reactive({
+  req(input$period)
+
+  dat |>
+    filter(between(month, period_range()[1], period_range()[2])) |>
+    left_join(census_pa, by = "county") |>
+    group_by(GEOID, county) |>
+    summarise(
+      n_periods = n(),
+      n_reported = sum(!is.na(deaths) & !is.na(population_2025)),
+      cases = if (n_reported > 0) mean(deaths[!is.na(population_2025)], na.rm = TRUE) else NA_real_,
+      population_2025 = first(population_2025),
+      rate = 1e5 * cases / population_2025,
+      .groups = "drop"
+    )
+})
+```
+
+
+```{r surveillance-data}
+# M3: compare non-overlapping rolling 12-month periods using the same denominator.
+# A 5-per-100,000 threshold is a descriptive screening choice, not a statistical test.
+change_threshold <- 5
+change_labels <- c("Increase of 5 or more", "Decrease of 5 or more",
+                   "Change smaller than 5", "Uncertain due to suppression",
+                   "No comparison available")
+change_colors <- c("#B2182B", "#2166AC", "#2E8B57", "#E5A83D", "#8A8A8A")
+
+comparison_dates <- reactive({
+  current <- period_range()[2]
+  # Match year and month instead of subtracting 365 days (leap years).
+  prior <- reporting_months[format(reporting_months, "%Y-%m") ==
+    format(current %m-% years(1), "%Y-%m")]
+  list(current = current, prior = if (length(prior)) prior[1] else as.Date(NA_character_))
+})
+
+change_data <- reactive({
+  dates <- comparison_dates()
+  current <- dat |>
+    filter(month == dates$current) |>
+    select(GEOID, county, current_deaths = deaths)
+  previous <- dat |>
+    filter(!is.na(dates$prior), month == dates$prior) |>
+    select(GEOID, previous_deaths = deaths) |>
+    mutate(has_previous = TRUE)
+
+  current |>
+    left_join(previous, by = "GEOID") |>
+    left_join(census_pa, by = "county") |>
+    mutate(
+      has_previous = coalesce(has_previous, FALSE),
+      # In the supplied dataset, all missing counts are suppressed (1–9).
+      current_low = coalesce(current_deaths, 1),
+      current_high = coalesce(current_deaths, 9),
+      previous_low = coalesce(previous_deaths, 1),
+      previous_high = coalesce(previous_deaths, 9),
+      change_low = if_else(has_previous,
+        1e5 * (current_low - previous_high) / population_2025, NA_real_),
+      change_high = if_else(has_previous,
+        1e5 * (current_high - previous_low) / population_2025, NA_real_),
+      status = case_when(
+        !has_previous | is.na(change_low) | is.na(change_high) ~ change_labels[5],
+        change_low >= change_threshold ~ change_labels[1],
+        change_high <= -change_threshold ~ change_labels[2],
+        change_low > -change_threshold & change_high < change_threshold ~ change_labels[3],
+        TRUE ~ change_labels[4]
+      ),
+      current_count = if_else(is.na(current_deaths), "1–9 (suppressed)",
+                              scales::comma(current_deaths)),
+      previous_count = case_when(
+        !has_previous ~ "Not available",
+        is.na(previous_deaths) ~ "1–9 (suppressed)",
+        TRUE ~ scales::comma(previous_deaths)
+      ),
+      change_text = case_when(
+        !has_previous ~ "Not available",
+        abs(change_low - change_high) < 1e-9 ~ sprintf("%+.1f", change_low),
+        TRUE ~ sprintf("%+.1f to %+.1f", change_low, change_high)
+      )
+    )
+})
+```
+
+Column {.tabset data-width=700}
+-----------------------------------------------------------------------
+
+
+### Death rate map
+```{r map, fig.height=4}
+renderLeaflet({
+
+  req(input$county, input$period)
+
+  my_map <- left_join(
+    pa_counties,
+    by_county(),
+    by = "GEOID"
+  )
+
+  pal <- leaflet::colorBin(
+    palette = "YlOrRd",
+    domain = c(0, pooled$rate[is.finite(pooled$rate)]),
+    bins = map_breaks,
+    na.color = "#D9D9D9",
+    pretty = FALSE
+  )
+
+  my_map <- my_map |>
+    mutate(
+      hover_text = if_else(
+        is.na(rate),
+        paste0(NAME, ": No reported counts"),
+        paste0(NAME, ": ", scales::number(rate, accuracy = 0.1), " / 100k")
+      ),
+      popup_text = paste0(
+        "<strong>", NAME, " County</strong><br>",
+        "Annual rate: ", if_else(is.na(rate), "Unavailable",
+          paste0(scales::number(rate, accuracy = 0.1), " per 100,000")), "<br>",
+        "Average annual deaths: ", if_else(is.na(cases), "Unavailable",
+          scales::number(cases, accuracy = 0.1)), "<br>",
+        "Population: ", scales::comma(population_2025), "<br>",
+        "Reporting months: ", n_reported, "/", n_periods
+      )
+    )
+
+  leaflet::leaflet(my_map) |>
+    leaflet::addTiles() |>
+    leaflet::addPolygons(
+      color = "white",
+      weight = 1,
+      fillColor = ~pal(rate),
+      fillOpacity = 0.85,
+      label = ~hover_text,
+      labelOptions = leaflet::labelOptions(direction = "auto", textsize = "11px"),
+      popup = ~popup_text,
+      popupOptions = leaflet::popupOptions(maxWidth = 210, minWidth = 100,
+        maxHeight = 140, autoPan = TRUE),
+      highlightOptions = leaflet::highlightOptions(
+        color = "#333333",
+        weight = 2,
+        bringToFront = TRUE
+      )
+    ) |>
+    leaflet::addPolygons(
+      data = filter(my_map, NAME == input$county),
+      fill = FALSE,
+      color = "#222222",
+      weight = 4,
+      opacity = 1,
+      label = ~hover_text,
+      labelOptions = leaflet::labelOptions(direction = "auto", textsize = "11px"),
+      popup = ~popup_text,
+      popupOptions = leaflet::popupOptions(maxWidth = 210, minWidth = 100,
+        maxHeight = 140, autoPan = TRUE)
+    ) |>
+    leaflet::addLegend(
+      position = "topright",
+      pal = pal,
+      values = ~rate,
+      title = paste0(
+        "Annual deaths<br>per 100,000<br>",
+        format(period_range()[1], "%b %Y"),
+        " – ",
+        format(period_range()[2], "%b %Y")
+      ),
+      opacity = 0.85,
+      na.label = "No reported counts"
+    ) |>
+      refresh_pa_map()
+})
+```
+
+> Darker red counties represent higher average annual drug overdose death rates per 100,000 residents during the selected reporting period. Rates use available rolling 12-month overdose death counts and 2025 Census population estimates. Gray counties indicate unavailable counts. The selected county is outlined in black.
+
+### Year-over-year change
+
+```{r change-map, fig.height=4}
+renderLeaflet({
+  req(input$county)
+  dates <- comparison_dates()
+  change_map <- left_join(pa_counties, change_data(), by = "GEOID") |>
+    mutate(
+      hover_text = paste0(NAME, ": ", case_when(
+        status == change_labels[1] ~ "Increase",
+        status == change_labels[2] ~ "Decrease",
+        status == change_labels[3] ~ "Below threshold",
+        status == change_labels[4] ~ "Uncertain",
+        TRUE ~ "No comparison"
+      )),
+      popup_text = paste0(
+        "<strong>", NAME, " County</strong><br>",
+        status, "<br>",
+        format(dates$current, "%b %Y"), " annual deaths: ", current_count, "<br>",
+        if (is.na(dates$prior)) "Prior year" else format(dates$prior, "%b %Y"),
+        " annual deaths: ", previous_count, "<br>",
+        "Rate change per 100,000: ", change_text
+      )
+    )
+  pal <- colorFactor(change_colors, domain = change_labels,
+                     levels = change_labels, ordered = TRUE)
+  leaflet(change_map) |>
+    addTiles() |>
+    addPolygons(color = "white", weight = 1,
+      fillColor = ~pal(status), fillOpacity = 0.85,
+      label = ~hover_text,
+      labelOptions = leaflet::labelOptions(direction = "auto", textsize = "11px"),
+      popup = ~popup_text,
+      popupOptions = leaflet::popupOptions(maxWidth = 210, minWidth = 100,
+        maxHeight = 140, autoPan = TRUE),
+      highlightOptions = highlightOptions(color = "#333333", weight = 2,
+                                           bringToFront = TRUE)) |>
+    addPolygons(data = filter(change_map, NAME == input$county),
+      fill = FALSE, color = "#222222", weight = 4, label = ~hover_text,
+      labelOptions = leaflet::labelOptions(direction = "auto", textsize = "11px"),
+      popup = ~popup_text,
+      popupOptions = leaflet::popupOptions(maxWidth = 210, minWidth = 100,
+        maxHeight = 140, autoPan = TRUE)) |>
+    addLegend(position = "topright", colors = change_colors,
+      labels = change_labels, opacity = 0.85,
+      title = "Annual rate change<br>per 100,000") |>
+      refresh_pa_map()
+})
+```
+
+> Hover labels show the change classification; click a county for its rate change per 100,000. Red and blue identify changes of at least 5 deaths per 100,000 in either direction, even under all possible suppressed counts; green indicates a change below the threshold, and amber means suppression prevents classification. These bounds account for suppression only, not chance variation, and the map cannot establish statistical significance or cause.
+
+### County summary
+
+```{r selected-summary}
+renderUI({
+  req(input$county, input$period)
+
+  one <- filter(by_county(), county == input$county)
+  validate(need(nrow(one) == 1, "No data for this area and period."))
+
+  # Year-over-year comparison
+  dates <- comparison_dates()
+
+  if (is.na(dates$prior)) {
+    change_note <- paste0(
+      "No year-earlier comparison is available for ",
+      format(dates$current, "%B %Y"),
+      "; choose an end month in January 2021 or later. ",
+      "Gray does not mean zero change. ",
+      "The map is a screening tool, not a significance test."
+    )
+  } else {
+    change <- filter(change_data(), county == input$county)
+
+    change_note <- paste0(
+      "From ", format(dates$prior, "%B %Y"), " to ",
+      format(dates$current, "%B %Y"), ", ", input$county,
+      " County's annual death rate changed by ",
+      change$change_text,
+      " per 100,000 residents (", tolower(change$status), "). ",
+      "The range, if shown, reflects suppressed counts rather than a confidence interval."
+    )
+  }
+
+  # Display county summary
+  tags$div(
+    style = "height: auto; padding: 8px;",
+    tags$h4(paste(input$county, "County")),
+    tags$h3(if (is.na(one$rate)) "Not available" else
+      sprintf("%.1f deaths per 100,000", one$rate)),
+    tags$p(sprintf(
+      "%s – %s: %s average annual deaths; %d/%d months reported.",
+      format(period_range()[1], "%b %Y"),
+      format(period_range()[2], "%b %Y"),
+      if (is.na(one$cases)) "Unavailable" else sprintf("%.1f", one$cases),
+      one$n_reported, one$n_periods
+    )),
+    tags$hr(),
+    tags$h4("Year-over-year comparison"),
+    tags$p(change_note, style = "margin-top: 8px; margin-bottom: 0;")
+  )
+})
+```
+
+
+
+Column {.tabset data-width=550}
+-----------------------------------------------------------------------
+
+### Overdose deaths over time
+```{r time-series, fig.height=4}
+renderPlotly({
+
+  req(input$county, input$period)
+
+  series_data <- bind_rows(
+    by_period |>
+      transmute(
+        month, cases,
+        area = "Pennsylvania (available counties)"
+      ),
+    dat |>
+      filter(county == input$county) |>
+      transmute(
+        month,
+        cases = deaths,
+        area = paste0(input$county, " County")
+      )
+  )
+
+  p <- ggplot(series_data, aes(month, cases)) +
+
+    # Shade the selected reporting period
+    annotate(
+      "rect",
+      xmin = period_range()[1],
+      xmax = period_range()[2],
+      ymin = -Inf,
+      ymax = Inf,
+      fill = "grey90"
+    ) +
+
+    # Possible suppressed deaths
+    geom_ribbon(
+      data = suppression_band,
+      aes(
+        x = month,
+        ymin = lower,
+        ymax = upper
+      ),
+      inherit.aes = FALSE,
+      fill = "#D69E66",
+      alpha = 0.35
+    ) +
+
+    geom_line(
+      aes(color = area),
+      linewidth = 1.05,
+      na.rm = TRUE
+    ) +
+
+    scale_color_manual(
+      values = setNames(
+        c("black", "#B2182B"),
+        c(
+          "Pennsylvania (available counties)",
+          paste0(input$county, " County")
+        )
+      )
+    ) +
+
+    facet_wrap(
+      ~area,
+      ncol = 1,
+      scales = "free_y"
+    ) +
+
+    scale_x_date(
+      date_breaks = "1 year",
+      date_labels = "%Y"
+    ) +
+
+    scale_y_continuous(
+      labels = scales::label_comma()
+    ) +
+
+    labs(
+      x = "Year",
+      y = "Deaths (rolling 12-month count)"
+    ) +
+
+    theme_minimal(base_size = 12) +
+
+    theme(
+      legend.position = "none",
+      strip.text = element_text(face = "bold")
+    )
+
+  ggplotly(p)
+
+})
+```
+
+> Gray shading marks the selected reporting period.
+Orange shading shows the possible contribution of
+suppressed county counts to statewide totals.
+Panels use different y-axis scales.
+Missing county counts are not zero.
+
+
+
+### For the health department
+
+```{r health-department}
+renderText({
+  dates <- comparison_dates()
+  d <- change_data()
+  if (is.na(dates$prior)) {
+    return(paste0("No county can be assessed for year-over-year change at this endpoint because the prior reporting year is unavailable. ",
+      "Use a later end month and examine the original rate map to identify areas of concern. ",
+      "Missing comparisons are not evidence of stable overdose mortality. ",
+      "The dashboard cannot identify causes; check local surveillance records before deciding on interventions."))
+  }
+  flagged <- d |>
+    filter(status == change_labels[1]) |>
+    arrange(desc(change_low))
+  first_sentence <- if (nrow(flagged)) {
+    priority <- head(flagged, 3)
+    paste0("For ", format(dates$current, "%B %Y"), ", look more closely at ",
+      paste(sprintf("%s County (at least +%.1f per 100,000)", priority$county,
+                    priority$change_low), collapse = "; "),
+      ", the largest minimum increases among ", nrow(flagged), " flagged counties.")
+  } else {
+    paste0("For ", format(dates$current, "%B %Y"),
+      ", no county meets the increase threshold under all possible suppressed counts.")
+  }
+  paste(first_sentence,
+    sprintf("%d counties meet the decrease threshold and %d have uncertain classifications because of suppression.",
+      sum(d$status == change_labels[2]), sum(d$status == change_labels[4])),
+    "The flags account for suppressed counts, but small populations, chance variation and provisional reporting mean that they are not proof of an outbreak.",
+    "The dashboard cannot identify the causes of changes or risks for individual residents.",
+    "Verify the counts with local surveillance staff, review emergency medical service and nonfatal overdose data, and assess whether naloxone distribution or treatment outreach should be expanded.")
+})
+```
+
+### About data & AI use
+Choose a county and reporting period in the sidebar to explore
+changes in overdose death rates and counts across Pennsylvania.
+
+- **Outcome and period:** Provisional county-level drug overdose deaths for rolling 12-month periods ending `r format(min(dat$month, na.rm = TRUE), "%B %Y")` through `r format(latest_month, "%B %Y")`.
+- **Population at risk:** Residents of Pennsylvania's 67 counties.
+- **Geography:** Pennsylvania counties, matched to 2020 U.S. Census county boundaries using five-digit FIPS/GEOID codes.
+- **Method:** The map displays average annual overdose death rates per 100,000 residents, calculated using available rolling 12-month death counts for the selected reporting months and 2025 Census county population estimates. The time series displays reported overdose deaths for Pennsylvania and the selected county. Gray shading marks the selected period, while orange shading represents the possible contribution of suppressed county counts.
+
+- **Source:** CDC National Center for Health Statistics, VSRR Provisional County-Level Drug Overdose Death Counts; U.S. Census Bureau Vintage 2025 County Population Estimates; county boundaries from the U.S. Census Bureau through the `tigris` R package.
+
+- **Suppressed data:** At the latest reporting period (`r format(latest_month, "%B %Y")`), `r sum(is.na(by_area$cases))` counties have suppressed overdose death counts of 1–9. These values remain missing rather than being treated as zero.
+
+- **Limitations:** Provisional overdose death counts may be revised. Suppressed county counts make statewide totals incomplete, although the shaded bounds illustrate their possible contribution. The map uses 2025 population estimates to calculate crude annual death rates, which are not age-adjusted and may be influenced by differences in county age distributions.
+
+- **M3 method:** Year-over-year change in crude annual death rates compares the last selected rolling 12-month count with the same reporting month one year earlier; suppressed values are bounded from 1 to 9. The 5-deaths-per-100,000 cutoff is an exploratory screening threshold, not a significance test.
+- **Scale:** Counties match the geography of the CDC counts, Census denominators and local public health planning. County averages can hide differences within counties, especially in large or diverse areas.
+- **M3 limits:** All 67 counties have rows for each reporting month in January 2020–March 2026; 1–9 counts are suppressed, and the first 12 months lack a year-earlier comparator. Fixed 2020 county boundaries and 2025 populations are used throughout; changing populations, reporting delays, historical completeness concerns and small counts limit comparisons. Bounds describe suppression only, not random variation.
+- **AI use:** ChatGPT assisted with R coding, debugging, data preparation, and visualization. For M3, it helped implement the year-over-year comparison, handle suppressed counts, verify calculations against the supplied CSV files, draft interpretation text, and improve the layout and hover labels.

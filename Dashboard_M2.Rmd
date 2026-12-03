@@ -292,7 +292,7 @@ flexdashboard::renderValueBox({
 })
 ```
 
-Column {data-width=550}
+Column {data-width=450}
 -----------------------------------------------------------------------
 
 ### Drug overdose deaths over time — Pennsylvania and selected county
